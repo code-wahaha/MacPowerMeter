@@ -1,0 +1,152 @@
+import Foundation
+
+let tmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+  .appendingPathComponent("power-meter-tests-" + UUID().uuidString, isDirectory: true)
+try FileManager().createDirectory(at: tmp, withIntermediateDirectories: true)
+defer { try? FileManager().removeItem(at: tmp) }
+var checks = 0
+func check(_ ok: Bool, _ title: String) {
+  guard ok else { fatalError(title) }
+  checks += 1
+}
+func near(_ value: Double, _ expected: Double, _ title: String) {
+  check(abs(value - expected) < 1e-9, title)
+}
+let file = tmp.appendingPathComponent("a/totals.json")
+let m = EnergyMeter(fileURL: file)
+func rec(_ source: MeterSource?, _ sec: Double, _ watts: Double?, _ charging: Double? = nil) {
+  m.record(
+    source: source, watts: watts, chargingWatts: charging, uptime: sec, wallTime: 10000 + sec)
+}
+check(m.lastSaveError == nil, "no history is valid")
+rec(.battery, 0, 36)
+rec(.battery, 10, 72)
+near(m.session.batteryWh, 0.15, "trapezoidal integration")
+near(m.totals.batterySeconds, 10, "battery duration")
+rec(.ac, 12, 1, 18)
+near(m.totals.batteryWh, 0.15, "no bridging across source change")
+near(m.session.batteryWh, 0, "session reset")
+check(FileManager().fileExists(atPath: file.path), "source change persisted totals")
+rec(.ac, 22, nil, 18)
+near(m.totals.acWh, 0, "missing primary channel")
+near(m.totals.chargingWh, 0.05, "charge is tracked independently")
+rec(.ac, 24, 36, nil)
+rec(.ac, 34, 36, nil)
+near(m.totals.acWh, 0.1, "AC power resumed")
+near(m.totals.chargingSeconds, 10, "missing charging not counted")
+rec(.ac, 3600, 36, 0)
+near(m.totals.acWh, 0.1, "no coverage across large gaps")
+m.breakContinuity()
+rec(.ac, 3601, 36, 0)
+near(m.totals.acWh, 0.1, "no bridging explicit sleep")
+rec(.ac, 3611, 36, 0)
+near(m.totals.acWh, 0.2, "resumed after sleep")
+near(m.totals.chargingSeconds, 20, "actual zero measured for charge")
+m.record(source: .ac, watts: 36, chargingWatts: 0, uptime: 3612, wallTime: 100000)
+near(m.totals.acWh, 0.2, "monotonic short but wall time long")
+rec(nil, 3613, 400)
+rec(.battery, 3614, 36, 40)
+rec(.battery, 3615, .nan, 40)
+rec(.battery, 3616, .infinity, 40)
+rec(.battery, 3617, -50, 40)
+rec(.battery, 3618, 36, 40)
+near(m.totals.batteryWh, 0.15, "invalid readings discarded")
+near(m.totals.chargingWh, 0.05, "charge ignored on battery")
+rec(.battery, 3628, 36)
+near(m.totals.batteryWh, 0.25, "battery resumed")
+near(m.session.batteryWh, 0.1, "new session energy only")
+m.flush()
+let restarted = EnergyMeter(fileURL: file)
+check(restarted.totals == m.totals, "totals survive restart")
+check(restarted.session == MeterTotals(), "no active session after restart")
+restarted.record(source: .battery, watts: 36, uptime: 3630, wallTime: 13630)
+check(restarted.totals == m.totals, "no bridging across restarts")
+
+let auto = EnergyMeter(fileURL: tmp.appendingPathComponent("auto.json"), saveInterval: 10)
+auto.record(source: .ac, watts: 36, uptime: 0, wallTime: 0)
+auto.record(source: .ac, watts: 36, uptime: 10, wallTime: 10)
+near(EnergyMeter(fileURL: auto.fileURL).totals.acWh, 0.1, "automatic timed save")
+auto.record(source: .ac, watts: 36, uptime: 15, wallTime: 9)
+near(auto.totals.acWh, 0.1, "wall clock reversal")
+auto.record(source: .ac, watts: 36, uptime: 15, wallTime: 10)
+near(auto.totals.acWh, 0.1, "monotonic clock reversal or duplicate")
+
+let damaged = tmp.appendingPathComponent("damaged.json")
+let original = Data("invalid-history".utf8)
+try original.write(to: damaged)
+let guarded = EnergyMeter(fileURL: damaged)
+guarded.record(source: .battery, watts: 36, uptime: 0, wallTime: 1000)
+guarded.record(source: .battery, watts: 36, uptime: 10, wallTime: 1010)
+guarded.flush()
+check(guarded.lastSaveError != nil, "damage is reported")
+let afterDamage = try Data(contentsOf: damaged)
+check(afterDamage == original, "damaged data protected")
+near(guarded.totals.batteryWh, 0.1, "continues in memory")
+
+let blocked = tmp.appendingPathComponent("missing-parent")
+let retry = EnergyMeter(fileURL: blocked.appendingPathComponent("total.json"))
+try original.write(to: blocked)
+retry.record(source: .ac, watts: 36, uptime: 0, wallTime: 1000)
+retry.record(source: .ac, watts: 36, uptime: 10, wallTime: 1010)
+retry.flush()
+check(retry.lastSaveError != nil, "temporary write failure is reported")
+try FileManager().removeItem(at: blocked)  // only this test's unique temporary path
+retry.flush()
+check(retry.lastSaveError == nil, "write recovers")
+near(EnergyMeter(fileURL: retry.fileURL).totals.acWh, 0.1, "no loss after recovered write")
+
+print("PASS \(checks) meter checks")
+let book = EnergyMeter(fileURL: tmp.appendingPathComponent("notes.json"))
+func add(_ t: Double, _ src: MeterSource) {
+  book.record(source: src, watts: 36, uptime: t, wallTime: t)
+}
+add(0, .ac)
+book.startNote("导出视频")
+add(10, .ac)
+add(11, .battery)
+add(21, .battery)
+near(book.active!.wh, 0.2, "note across two modes")
+book.clearTotals()
+near(book.active!.wh, 0.2, "reset keeps active note")
+add(31, .battery)
+book.flush()
+let reopened = EnergyMeter(fileURL: book.fileURL)
+near(reopened.active!.wh, 0.3, "active note after relaunch")
+reopened.finishNote()
+near(reopened.notes[0].wh, 0.3, "finish stores measurement")
+reopened.clearTotals()
+let again = EnergyMeter(fileURL: reopened.fileURL)
+check(again.notes[0].title == "导出视频" && again.active == nil, "reset preserves finished note")
+print("PASS notes, clear and relaunch (\(checks) total checks)")
+let path2 = tmp.appendingPathComponent("restored-active.json")
+let before = EnergyMeter(fileURL: path2)
+before.record(source: .ac, watts: 72, uptime: 1, wallTime: 1)
+before.startNote("跨重启")
+before.record(source: .ac, watts: 72, uptime: 11, wallTime: 11)
+before.breakContinuity()
+let after = EnergyMeter(fileURL: path2)
+after.record(source: .battery, watts: 36, uptime: 1, wallTime: 5000)
+after.record(source: .battery, watts: 36, uptime: 11, wallTime: 5010)
+after.finishNote()
+near(after.totals.acWh, 0.2, "AC persisted")
+near(after.totals.batteryWh, 0.1, "new battery run")
+near(
+  after.notes.last!.wh, 0.3, "active note resumes across actual meter instances and a new uptime")
+print("PASS \(checks) total checks")
+let hoursMeter = EnergyMeter(
+  fileURL: tmp.appendingPathComponent("hours.json"), saveInterval: 100000)
+for i in 0...3600 {
+  hoursMeter.record(source: .ac, watts: 65.1, uptime: Double(i), wallTime: Double(i))
+}
+for i in 3601...7201 {
+  hoursMeter.record(source: .battery, watts: 40, uptime: Double(i), wallTime: Double(i))
+}
+check(displayedKWh(hoursMeter.totals.acWh) == "0.06510", "65.1 W for one hour")
+check(displayedKWh(hoursMeter.totals.batteryWh) == "0.04000", "40 W for a battery hour")
+check(
+  displayedKWh(hoursMeter.totals.acWh + hoursMeter.totals.batteryWh) == "0.10510", "combined kWh")
+check(
+  meteredTime(hoursMeter.totals.acSeconds) == "1:00:00"
+    && meteredTime(hoursMeter.totals.batterySeconds) == "1:00:00", "separate measured hours")
+check(displayedKWh(1000) == "1.00000", "one kilowatt-hour")
+print("PASS", checks, "checks including kWh, split and combined totals")

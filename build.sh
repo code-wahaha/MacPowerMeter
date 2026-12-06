@@ -1,0 +1,15 @@
+#!/bin/zsh
+set -eu
+cd "${0:a:h}"
+out="${1:-build}"
+out="${out:a}"
+mkdir -p "$out/MacPowerMeter.app/Contents/MacOS" "$out/cache"
+clang -O2 -Wall -c Sensor.c -o "$out/Sensor.o"
+swiftc -O -module-cache-path "$out/cache" -import-objc-header Sensor.h -framework AppKit -framework IOKit Meter.swift Panel.swift main.swift "$out/Sensor.o" -o "$out/MacPowerMeter.app/Contents/MacOS/MacPowerMeter"
+cp Info.plist "$out/MacPowerMeter.app/Contents/Info.plist"
+codesign --force --sign - "$out/MacPowerMeter.app"
+codesign --verify --strict "$out/MacPowerMeter.app"
+mkdir -p "$out/tests"
+cp Tests.swift "$out/tests/main.swift"
+swiftc -module-cache-path "$out/cache" Meter.swift "$out/tests/main.swift" -o "$out/tests/check"
+"$out/tests/check"
